@@ -2,6 +2,7 @@
   "expo": {
     "name": "Identa",
     "slug": "identa",
+    "owner": "userdevx",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/brand/identa-icon.png",
@@ -104,8 +105,13 @@
     "runtimeVersion": {
       "policy": "appVersion"
     },
+    "updates": {
+      "url": "https://u.expo.dev/82c67781-807d-4d28-a525-2a642ef29694"
+    },
     "extra": {
-      "eas": {}
+      "eas": {
+        "projectId": "82c67781-807d-4d28-a525-2a642ef29694"
+      }
     }
   }
 }
