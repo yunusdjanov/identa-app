@@ -24,6 +24,9 @@ interface PersistedSession {
 }
 
 interface AuthState {
+  // Local to this process. A refresh belongs to one login, even if the
+  // same user logs in again while the previous request is in flight.
+  sessionVersion: number
   user: ApiUser | null
   tokens: AuthTokens | null
   isAuthenticated: boolean
@@ -50,6 +53,7 @@ function persist(session: PersistedSession | null): void {
 }
 
 export const useAuthStore = create<AuthState>((set, get) => ({
+  sessionVersion: 0,
   user: null,
   tokens: null,
   isAuthenticated: false,
@@ -58,7 +62,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     persist({ user, tokens })
     // Tag Sentry events with the user id (no name/email — see sentry.ts).
     setSentryUser(user.id)
-    set({ user, tokens, isAuthenticated: true, isHydrating: false })
+    set({
+      sessionVersion: get().sessionVersion + 1,
+      user,
+      tokens,
+      isAuthenticated: true,
+      isHydrating: false,
+    })
   },
   setUser: (user) => {
     const { tokens } = get()
@@ -76,7 +86,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     // Clear user context so events captured after sign-out don't get
     // mis-attributed to the previous account.
     setSentryUser(null)
-    set({ user: null, tokens: null, isAuthenticated: false, isHydrating: false })
+    set({
+      sessionVersion: get().sessionVersion + 1,
+      user: null,
+      tokens: null,
+      isAuthenticated: false,
+      isHydrating: false,
+    })
   },
   hydrate: async () => {
     try {
@@ -89,6 +105,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         if ('tokens' in parsed && parsed.tokens) {
           setSentryUser(parsed.user.id)
           set({
+            sessionVersion: get().sessionVersion + 1,
             user: parsed.user,
             tokens: parsed.tokens,
             isAuthenticated: true,

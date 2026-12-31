@@ -165,3 +165,121 @@ describe('401 → refresh → retry', () => {
     expect(useAuthStore.getState().isAuthenticated).toBe(false)
   })
 })
+
+describe('independent mobile sessions', () => {
+  let api: MockAdapter
+  let auth: MockAdapter
+
+  beforeEach(() => {
+    api = new MockAdapter(client)
+    auth = new MockAdapter(require('axios'))
+    setTokens('old', 'refresh-1')
+  })
+
+  afterEach(() => {
+    api.restore()
+    auth.restore()
+    clearAuth()
+  })
+
+  const refreshUrl = /\/auth\/refresh$/
+  const renewed = { data: { tokens: { access_token: 'new', refresh_token: 'refresh-2' } } }
+
+  it.each(['network', 'timeout', '429', '503', 'malformed'])(
+    'keeps credentials after a transient refresh failure (%s) and recovers on the next request',
+    async (reason) => {
+      api.onGet('/patients').reply((req) => [
+        req.headers?.Authorization === 'Bearer new' ? 200 : 401,
+        {},
+      ])
+      const handler = auth.onPost(refreshUrl)
+      if (reason === 'network') handler.networkErrorOnce()
+      else if (reason === 'timeout') handler.timeoutOnce()
+      else if (reason === 'malformed') handler.replyOnce(200, {})
+      else handler.replyOnce(Number(reason), {})
+      auth.onPost(refreshUrl).reply(200, renewed)
+
+      await expect(client.get('/patients')).rejects.toBeInstanceOf(ApiError)
+      expect(useAuthStore.getState().isAuthenticated).toBe(true)
+      expect(useAuthStore.getState().tokens?.refresh_token).toBe('refresh-1')
+      await expect(client.get('/patients')).resolves.toMatchObject({ status: 200 })
+      expect(useAuthStore.getState().tokens?.refresh_token).toBe('refresh-2')
+    }
+  )
+
+  it('ends the current session when the server rejects its refresh token', async () => {
+    api.onGet('/patients').reply(401)
+    auth.onPost(refreshUrl).reply(401)
+    await expect(client.get('/patients')).rejects.toMatchObject({ kind: 'unauthorized' })
+    expect(useAuthStore.getState().tokens).toBeNull()
+  })
+
+  it('does not refresh or log out on a failed login attempt', async () => {
+    api.onPost('/auth/login').reply(401)
+    await expect(client.post('/auth/login')).rejects.toMatchObject({ kind: 'unauthorized' })
+    expect(auth.history.post).toHaveLength(0)
+    expect(useAuthStore.getState().tokens?.access_token).toBe('old')
+  })
+
+  it('renews CSRF once without rotating bearer tokens or logging out on a second 419', async () => {
+    auth.onGet(/\/auth\/csrf-token$/).reply(200, { token: 'fresh' })
+    api.onPost('/auth/change-password').reply(419)
+    await expect(client.post('/auth/change-password', {}, {
+      headers: { 'X-CSRF-TOKEN': 'stale', Cookie: 'identa-session=old' },
+    })).rejects.toMatchObject({ kind: 'csrf' })
+    expect(api.history.post).toHaveLength(2)
+    expect(api.history.post[1].headers?.['X-CSRF-TOKEN']).toBe('fresh')
+    expect(api.history.post[1].headers?.Cookie).toBeUndefined()
+    expect(auth.history.post).toHaveLength(0)
+    expect(useAuthStore.getState().isAuthenticated).toBe(true)
+  })
+
+  it('still logs out an account disabled by the server', async () => {
+    api.onGet('/auth/me').reply(403, { error: { code: 'account_inactive' } })
+    await expect(client.get('/auth/me')).rejects.toMatchObject({ kind: 'forbidden' })
+    expect(useAuthStore.getState().isAuthenticated).toBe(false)
+  })
+
+  it('shares one refresh across parallel 401s and reuses the new token for late 401s', async () => {
+    let release!: (response: [number, object]) => void
+    const delayed = new Promise<[number, object]>((resolve) => { release = resolve })
+    api.onGet('/slow').replyOnce(() => delayed)
+    api.onGet('/slow').reply(200)
+    api.onGet('/patients').reply((req) => [
+      req.headers?.Authorization === 'Bearer new' ? 200 : 401,
+      {},
+    ])
+    auth.onPost(refreshUrl).reply(200, renewed)
+
+    const slow = client.get('/slow')
+    await Promise.all([client.get('/patients'), client.get('/patients')])
+    release([401, {}])
+    await slow
+    expect(auth.history.post).toHaveLength(1)
+    expect(useAuthStore.getState().tokens?.access_token).toBe('new')
+  })
+
+  it.each([200, 401])('ignores a stale refresh response (%i) after another login', async (status) => {
+    api.onPost('/patients').reply(401)
+    auth.onPost(refreshUrl).reply(() => {
+      const { user, tokens, setSession } = useAuthStore.getState()
+      setSession(user!, { ...tokens!, access_token: 'other', refresh_token: 'other-refresh' })
+      return [status, renewed]
+    })
+
+    await expect(client.post('/patients')).rejects.toMatchObject({ kind: 'unauthorized' })
+    expect(api.history.post).toHaveLength(1)
+    expect(useAuthStore.getState().tokens?.access_token).toBe('other')
+  })
+
+  it('does not restore a signed-out session after a successful late refresh', async () => {
+    api.onGet('/patients').reply(401)
+    auth.onPost(refreshUrl).reply(() => {
+      useAuthStore.getState().logout()
+      return [200, renewed]
+    })
+    await expect(client.get('/patients')).rejects.toMatchObject({ kind: 'unauthorized' })
+    expect(useAuthStore.getState().tokens).toBeNull()
+    expect(api.history.get).toHaveLength(1)
+  })
+})
