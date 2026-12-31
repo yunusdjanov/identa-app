@@ -1,5 +1,7 @@
 import axios, { AxiosError, type InternalAxiosRequestConfig } from 'axios'
 import { API_URL } from '../constants'
+import { useAuthStore } from '../stores/auth'
+import { acquireCsrf, clearCsrf, csrfHeaders } from './csrf'
 import { captureError } from '../lib/sentry'
 
 // Normalized error surface so React Query / call sites can branch on
@@ -8,7 +10,8 @@ import { captureError } from '../lib/sentry'
 export type ApiErrorKind =
   | 'network'      // request never reached the server (no internet, DNS, TLS)
   | 'timeout'      // server didn't respond within axios timeout
-  | 'unauthorized' // 401 / 419 — session expired
+  | 'unauthorized' // 401
+  | 'csrf'         // 419 — renew the cookie handshake separately
   | 'forbidden'    // 403 — user can't do this action
   | 'not_found'    // 404
   | 'validation'   // 422 — backend rejected with field errors
@@ -57,44 +60,33 @@ const client = axios.create({
   timeout: 20_000,
 })
 
-// Custom request config flag: marks a request as already retried after a
-// token refresh so we don't loop forever.
 interface RetryableConfig extends InternalAxiosRequestConfig {
+  _sessionVersion?: number
   _retriedAfterRefresh?: boolean
+  _retriedCsrf?: boolean
   _skipAuthHeader?: boolean
 }
 
-// Attach the bearer token from the auth store on every outbound request.
-// We resolve the token lazily so app startup order doesn't matter (the
-// store can hydrate after this module loads).
+const publicAuth = /^\/auth\/(login|register|google|forgot-password|reset-password)$/
+
 client.interceptors.request.use((config) => {
   const cfg = config as RetryableConfig
-  if (cfg._skipAuthHeader) return cfg
-  // Dynamic require avoids a circular import at module load.
-  // `getState()` returns the latest snapshot, so token rotation after
-  // refresh is picked up immediately.
-
-  const { useAuthStore } = require('../stores/auth') as typeof import('../stores/auth')
-  const token = useAuthStore.getState().tokens?.access_token
-  if (token) {
-    cfg.headers.Authorization = `Bearer ${token}`
+  const session = useAuthStore.getState()
+  if (cfg._sessionVersion !== undefined && cfg._sessionVersion !== session.sessionVersion) {
+    // Never replay an earlier user's request under a new login.
+    throw new ApiError('Session changed', 'unauthorized')
+  }
+  cfg._sessionVersion = session.sessionVersion
+  if (!cfg._skipAuthHeader && !publicAuth.test(cfg.url ?? '') && session.tokens?.access_token) {
+    cfg.headers.Authorization = `Bearer ${session.tokens.access_token}`
   }
   return cfg
 })
 
-// Pending refresh promise — coalesces concurrent 401s so we only hit
-// /auth/refresh once even if 10 requests fire at the same time.
-let refreshInFlight: Promise<string | null> | null = null
+let refreshInFlight: { version: number; promise: Promise<void> } | null = null
 
-async function performRefresh(): Promise<string | null> {
-  const { useAuthStore } = require('../stores/auth') as typeof import('../stores/auth')
-  const refreshToken = useAuthStore.getState().tokens?.refresh_token
-  if (!refreshToken) return null
-
+async function performRefresh(version: number, refreshToken: string): Promise<void> {
   try {
-    // Skip the auth header on the refresh call — sending the expired
-    // access token would just cause another 401 loop. The refresh token
-    // travels in the body per the backend contract.
     const response = await axios.post(
       `${API_URL}/auth/refresh`,
       { refresh_token: refreshToken },
@@ -104,59 +96,84 @@ async function performRefresh(): Promise<string | null> {
       }
     )
     const tokens = response.data?.data?.tokens
-    if (tokens?.access_token && tokens?.refresh_token) {
-      useAuthStore.getState().setTokens(tokens)
-      return tokens.access_token
+    if (!tokens?.access_token || !tokens?.refresh_token) {
+      throw new ApiError('Invalid refresh response', 'server')
     }
-    return null
-  } catch {
-    return null
+
+    const session = useAuthStore.getState()
+    if (session.sessionVersion === version && session.tokens?.refresh_token === refreshToken) {
+      session.setTokens(tokens)
+    }
+  } catch (error) {
+    if (!axios.isAxiosError(error)) throw error
+    const session = useAuthStore.getState()
+    // Only a rejected refresh credential ends this login. Keep it on
+    // network errors, rate limits and server outages for the next request.
+    if (
+      error.response?.status === 401 &&
+      session.sessionVersion === version &&
+      session.tokens?.refresh_token === refreshToken
+    ) {
+      session.logout()
+    }
+    throw normalizeError(error)
   }
+}
+
+function refreshSession(version: number, refreshToken: string): Promise<void> {
+  if (refreshInFlight?.version === version) return refreshInFlight.promise
+  const promise = performRefresh(version, refreshToken).finally(() => {
+    if (refreshInFlight?.version === version) refreshInFlight = null
+  })
+  refreshInFlight = { version, promise }
+  return promise
 }
 
 client.interceptors.response.use(
   (res) => res,
   async (error: AxiosError) => {
+    if (isApiError(error)) throw error
     const normalized = normalizeError(error)
     const original = error.config as RetryableConfig | undefined
+    const session = useAuthStore.getState()
+    if (!original || original._sessionVersion !== session.sessionVersion) throw normalized
 
-    // 401 → attempt a single refresh + retry. If refresh fails we fall
-    // through to the unauthorized branch below (logout).
+    if (normalized.kind === 'csrf' && !original._retriedCsrf && original.url?.startsWith('/auth/')) {
+      original._retriedCsrf = true
+      clearCsrf()
+      try {
+        const handshake = await acquireCsrf(true)
+        // Let the native cookie jar supply the session if Set-Cookie was hidden.
+        original.headers.delete('Cookie')
+        original.headers.set(csrfHeaders(handshake))
+      } catch (cause) {
+        throw axios.isAxiosError(cause) ? normalizeError(cause) : normalized
+      }
+      return client(original)
+    }
+
     if (
       normalized.kind === 'unauthorized' &&
-      original &&
-      !original._retriedAfterRefresh
+      !original._retriedAfterRefresh &&
+      original.headers.Authorization &&
+      session.tokens
     ) {
       original._retriedAfterRefresh = true
-      refreshInFlight = refreshInFlight ?? performRefresh().finally(() => {
-        refreshInFlight = null
-      })
-      const newToken = await refreshInFlight
-      if (newToken) {
-        original.headers = original.headers ?? {}
-        ;(original.headers as Record<string, string>).Authorization = `Bearer ${newToken}`
-        return client(original)
+      // A delayed 401 for a token already rotated by another request only
+      // needs a retry. The request interceptor attaches the current token.
+      if (original.headers.Authorization === `Bearer ${session.tokens.access_token}`) {
+        if (!session.tokens.refresh_token) {
+          session.logout()
+          throw normalized
+        }
+        await refreshSession(session.sessionVersion, session.tokens.refresh_token)
       }
+      return client(original)
     }
 
-    // Session truly expired (no refresh available, refresh failed, or
-    // already retried once) — drop the session so the app falls back to
-    // the login screen.
-    if (normalized.kind === 'unauthorized') {
-      const { useAuthStore } = require('../stores/auth') as typeof import('../stores/auth')
-      useAuthStore.getState().logout()
-    }
-
-    // Account blocked/deleted mid-session: the backend returns 403 with
-    // `code: 'account_inactive'` (AuthController). Treat it like a session end
-    // — drop local state so the app falls back to login. Gated on the specific
-    // code so ordinary permission-denied 403s don't sign the user out.
-    if (
-      normalized.kind === 'forbidden' &&
-      (error.response?.data as { code?: string } | undefined)?.code === 'account_inactive'
-    ) {
-      const { useAuthStore } = require('../stores/auth') as typeof import('../stores/auth')
-      useAuthStore.getState().logout()
+    const body = error.response?.data as { code?: string; error?: { code?: string } } | undefined
+    if (normalized.kind === 'forbidden' && (body?.error?.code ?? body?.code) === 'account_inactive') {
+      session.logout()
     }
 
     // Report classes of error that deserve operator attention. We skip
@@ -167,8 +184,8 @@ client.interceptors.response.use(
     // mean a backend regression or unexpected response shape.
     if (normalized.kind === 'server' || normalized.kind === 'unknown') {
       captureError(normalized, {
-        api_url: original?.url ?? error.config?.url,
-        api_method: (original?.method ?? error.config?.method)?.toUpperCase(),
+        api_url: original.url,
+        api_method: original.method?.toUpperCase(),
         api_status: normalized.status,
         api_kind: normalized.kind,
       })
@@ -190,7 +207,10 @@ function normalizeError(error: AxiosError): ApiError {
   const status = error.response.status
   const data = error.response.data as any
 
-  if (status === 401 || status === 419) {
+  if (status === 419) {
+    return new ApiError('CSRF token expired', 'csrf', { status, cause: error })
+  }
+  if (status === 401) {
     return new ApiError('Session expired', 'unauthorized', { status, cause: error })
   }
   if (status === 403) {
